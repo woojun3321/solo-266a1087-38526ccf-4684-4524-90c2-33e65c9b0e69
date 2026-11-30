@@ -2,7 +2,16 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text, Uuid, func
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -70,3 +79,69 @@ class Maintenance(Base):
     )
 
     device: Mapped[Device] = relationship(back_populates="maintenances")
+
+
+class ReservationBatch(Base):
+    """运维按到货单提交的一批序列号预留。
+
+    预留以 expires_at 判定是否有效；过期后未登记的号自动释放。
+    批号与预留记录都落库，因此服务重启后未到期预留继续有效。
+    """
+
+    __tablename__ = "reservation_batches"
+    __table_args__ = (
+        Index("ix_reservation_batches_expires_at", "expires_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    batch_no: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    # 预留时长（秒），便于审计与展示
+    reserved_seconds: Mapped[int] = mapped_column(nullable=False)
+    reserved_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+
+    reservations: Mapped[list["Reservation"]] = relationship(
+        back_populates="batch", lazy="selectin"
+    )
+
+
+class Reservation(Base):
+    """批内单个序列号的预留；已登记后登记接口会标记 consumed_at。"""
+
+    __tablename__ = "reservations"
+    __table_args__ = (
+        UniqueConstraint(
+            "batch_no", "serial_norm", name="uq_reservations_batch_serial"
+        ),
+        Index("ix_reservations_serial_norm", "serial_norm"),
+        Index("ix_reservations_batch_no", "batch_no"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    batch_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("reservation_batches.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    batch_no: Mapped[str] = mapped_column(String(64), nullable=False)
+    # 预留时提交的原始序列号（保留大小写）
+    serial: Mapped[str] = mapped_column(String(128), nullable=False)
+    # 归一化序列号，查重忽略大小写
+    serial_norm: Mapped[str] = mapped_column(String(128), nullable=False)
+    # 凭批号成功登记后写入，之后该预留不再占用号码
+    consumed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    batch: Mapped[ReservationBatch] = relationship(back_populates="reservations")

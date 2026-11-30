@@ -23,6 +23,15 @@ from app.models import (
     Maintenance,
 )
 from app.serials import normalize_serial, serial_xact_lock, validate_serial
+from app.reservations import (
+    consume_reservation,
+    db_now,
+    ensure_serial_not_reserved,
+    validate_reservation_for_registration,
+)
+
+# 序列号已存在时对外的 reason 标识
+REASON_DEVICE_EXISTS = "device_exists"
 
 
 def get_device_or_404(session: Session, device_id: uuid.UUID) -> Device:
@@ -35,11 +44,18 @@ def get_device_or_404(session: Session, device_id: uuid.UUID) -> Device:
 # ---------------------------------------------------------------------------
 # 设备登记
 # ---------------------------------------------------------------------------
-def register_device(session: Session, raw_serial: str) -> Device:
+def register_device(
+    session: Session, raw_serial: str, batch_no: str | None = None
+) -> Device:
     """登记新设备。
 
     - 序列号限英文字母和数字；
     - 忽略大小写查重，已有号（含同组其他大小写变体）拒绝登记；
+    - 不带批号：号码正被有效预留时拒绝，且不占用该预留；
+    - 带批号：号码必须仍由该批有效预留，登记成功才消耗预留；
+      即使号码空着，过期批号也不能用来登记；
+    - 同号请求在咨询锁上排队，拿到锁后按“轮到它办理”的时刻重新检查
+      号码占用与预留是否到期；
     - 同一新号并发登记时，靠序列号咨询锁串行化，最多成功一笔。
     """
     try:
@@ -49,6 +65,19 @@ def register_device(session: Session, raw_serial: str) -> Device:
 
     norm = normalize_serial(raw_serial)
     with serial_xact_lock(session, norm):
+        # 等待过锁的请求在这里取当前时刻，后续到期判断以此为准
+        now = db_now(session)
+
+        if batch_no is not None:
+            # 带批号时先过预留这关：批号必须存在、未到期，号码必须在批内且未被消耗。
+            # 即使号码当前空着，过期批号也不能用来登记。
+            reservation = validate_reservation_for_registration(
+                session, batch_no, raw_serial, norm, now
+            )
+        else:
+            # 普通登记不得占用他人的有效预留
+            ensure_serial_not_reserved(session, norm, now)
+
         existing = session.scalar(
             select(Device).where(
                 Device.serial_norm == norm,
@@ -59,7 +88,13 @@ def register_device(session: Session, raw_serial: str) -> Device:
             raise SerialConflictError(
                 f"序列号已存在（忽略大小写）：已登记为 {existing.serial}",
                 existing_device_id=existing.id,
+                reason=REASON_DEVICE_EXISTS,
             )
+
+        # 消耗预留与写入设备处于同一事务：登记失败整体回滚，预留不被消耗
+        if batch_no is not None:
+            consume_reservation(reservation, now)
+
         device = Device(
             serial=raw_serial,
             serial_norm=norm,
@@ -69,12 +104,13 @@ def register_device(session: Session, raw_serial: str) -> Device:
         try:
             session.flush()
         except IntegrityError as exc:
-            # 数据库唯一约束已启用时的兜底拦截
+            # 数据库唯一约束已启用时的兜底拦截；回滚时预留消耗一并撤销
             if isinstance(exc.orig, UniqueViolation):
                 session.rollback()
                 raise SerialConflictError(
                     "序列号已存在（数据库唯一约束拦截）",
                     existing_device_id=None,
+                    reason=REASON_DEVICE_EXISTS,
                 ) from exc
             raise
         session.commit()

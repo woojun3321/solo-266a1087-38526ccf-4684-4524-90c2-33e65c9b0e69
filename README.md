@@ -5,6 +5,7 @@
 
 - 序列号仅允许英文字母和数字，**查重忽略大小写**（归一化为大写）；
 - 已有号拒绝新登记；同一新号并发登记最多成功一笔；
+- 运维可按到货单**批量预留**序列号并拿到批号，安装人员凭批号逐台登记；
 - 运维查询重号组，选择保留的设备 ID 归并：同组检修全部归入保留 ID，其余设备移除；
 - 归并失败整组回滚、保持原状；
 - 与归并并发的检修若成功提交，之后一定能从保留 ID 查到；
@@ -40,7 +41,9 @@ docker compose down -v
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/devices` | 登记设备，body `{"serial": "Abc123"}` |
+| POST | `/reservations` | 批量预留，body `{"serials": ["Abc123"], "ttl_seconds": 7200}` |
+| GET | `/reservations/{batch_no}` | 批号详情：到期时间、各号是否已登记 |
+| POST | `/devices` | 登记设备，body `{"serial": "Abc123"}`；可选 `"batch_no"` |
 | GET | `/devices?include_removed=false` | 设备列表（默认不含已移除） |
 | GET | `/devices/{id}` | 设备详情，含全部检修记录 |
 | POST | `/devices/{id}/maintenances` | 登记检修，body `{"description": "..."}` |
@@ -50,12 +53,19 @@ docker compose down -v
 | POST | `/unique-constraint/enable` | 重号清零后启用数据库级唯一约束 |
 | GET | `/health` | 健康检查 |
 
+预留接口兼容别名：`serials` 也可写 `serial_numbers`；`ttl_seconds` 也可写
+`duration_seconds` / `reserve_seconds`；登记的 `batch_no` 也可写 `batch_number`。
+
 错误响应统一为 `{"code": "...", "message": "..."}`，常见状态码：
 
 | HTTP | code | 场景 |
 | --- | --- | --- |
-| 422 | `invalid_serial` / FastAPI 校验 | 序列号含非字母数字字符或为空 |
-| 409 | `serial_conflict` | 序列号已存在（忽略大小写），响应带 `existing_device_id` |
+| 422 | `invalid_serial` / FastAPI 校验 | 序列号含非字母数字字符或为空；预留时长为非正数 |
+| 409 | `serial_conflict` | 号码已在役 / 批内重号 / 被其他批有效预留 / 普通登记撞上有效预留；响应带 `reason` 与 `existing_device_id` 或 `reserved_batch_no` |
+| 404 | `batch_not_found` | 批号不存在 |
+| 409 | `batch_expired` | 凭已到期批号登记，响应带 `expires_at` |
+| 409 | `serial_not_reserved` | 带批号登记，但号码不在这批预留清单里 |
+| 409 | `reservation_consumed` | 该号码已凭此批登记过，预留已消耗 |
 | 404 | `device_not_found` / `no_duplicates` | 设备不存在 / 不是有效重号组或保留 ID 不在组内 |
 | 410 | `device_removed` | 向已归并移除的设备登记检修，响应带 `merged_into_id` |
 | 409 | `duplicates_remaining` | 仍有重号，无法启用唯一约束 |
@@ -74,6 +84,24 @@ curl -s -X POST http://localhost:8000/api/v1/merge \
 
 # 3. 所有重号组清理完后，启用数据库级唯一约束
 curl -s -X POST http://localhost:8000/api/v1/unique-constraint/enable
+```
+
+### 装机：批量预留 → 凭批号逐台登记
+
+```bash
+# 1. 运维按到货单提交一批序列号，预留 2 小时；成功拿到批号与到期时间
+curl -s -X POST http://localhost:8000/api/v1/reservations \
+  -H 'Content-Type: application/json' \
+  -d '{"serials":["SN001","sn002","SN003"],"ttl_seconds":7200}'
+# => {"batch_no":"B20261130A1B2C3D4E5F6","expires_at":"...","serial_count":3,...}
+
+# 2. 安装人员凭批号逐台走原登记接口
+curl -s -X POST http://localhost:8000/api/v1/devices \
+  -H 'Content-Type: application/json' \
+  -d '{"serial":"SN001","batch_no":"B20261130A1B2C3D4E5F6"}'
+
+# 3. 查看这批还剩几个号没登记
+curl -s http://localhost:8000/api/v1/reservations/B20261130A1B2C3D4E5F6 | jq
 ```
 
 ## 四、关键设计与并发正确性
@@ -129,6 +157,22 @@ ON devices (serial_norm) WHERE status = 'active';
   避免被长事务无限挂起；
 - 启用后应用层咨询锁查重仍然生效，数据库索引作为最后兜底，重号不可能落库。
 
+### 6. 批量预留的原子性与时间语义
+
+- **整批原子**：批内重号、任一号已在役、任一号已被其他批有效预留 → 整批拒绝，
+  一个号也不留（预留写入在同一事务，失败即回滚）；
+- **预留持久化**：`reservation_batches` + `reservations` 两张表，有效与否只看
+  `expires_at` 与 `consumed_at`，进程重启后未到期预留照常有效；
+- **普通登记不占用预留**：号码被有效预留时普通登记返回 409；其他号码的普通登记
+  只需拿自己那把一个锁，不必等待整批预留完成；
+- **登记失败不消耗预留**：凭批号登记时，预留消耗与设备写入在同一事务，失败整体回滚，
+  到期前可重试；
+- **到期即释放**：到期后未登记的号可重新预留或普通登记；凭过期批号登记一律
+  `409 batch_expired`，即使号码当前空着；
+- **排队后复查**：同号请求在咨询锁上等待，拿到锁后用 `clock_timestamp()`
+  （而非事务开始时的 `now()`）重新检查号码占用与预留是否到期，以“轮到它办理”
+  的时刻为准。
+
 ## 五、本地开发与测试
 
 ```bash
@@ -137,14 +181,16 @@ export DATABASE_URL='postgresql+psycopg://app@localhost:5432/snm'
 python -m app.seed                      # 建表 + 样例数据（幂等）
 uvicorn app.main:app --reload
 
-pytest -q                               # 14 个用例，需可连接 PostgreSQL
+pytest -q                               # 35 个用例，需可连接 PostgreSQL
 bash scripts/e2e.sh                     # 端到端流程（需 jq）
 python scripts/stress_concurrency.py    # 并发交错压测
 ```
 
 测试覆盖：序列号校验、忽略大小写冲突、12 线程并发登记仅 1 笔成功、
 归并迁移与回滚、已移除设备 410、归并/检修并发两种时序、
-唯一索引启用/拦截/失败重试与幂等。
+唯一索引启用/拦截/失败重试与幂等；批量预留的整批原子性、凭批号登记消耗、
+普通登记避让预留、过期释放与重新预留、服务重启后有效、并发下只剩一笔成功、
+锁等待后按办理时刻复查到期。
 
 ## 六、目录结构
 
@@ -152,15 +198,16 @@ python scripts/stress_concurrency.py    # 并发交错压测
 app/
   config.py        环境变量与常量
   database.py      SQLAlchemy 引擎/会话
-  models.py        Device / Maintenance ORM
+  models.py        Device / Maintenance / ReservationBatch / Reservation ORM
   serials.py       序列号校验、归一化、咨询锁
+  reservations.py  批量预留：提交、查询、凭批号登记校验与消耗
   schemas.py       Pydantic 模型
   exceptions.py    业务异常与 HTTP 状态码映射
   services.py      登记、检修、查重、归并、唯一约束
   routers.py       HTTP 路由
   main.py          FastAPI 入口与异常处理
   seed.py          幂等建表与重号样例
-tests/             pytest 用例
+tests/             pytest 用例（含 test_reservations.py）
 scripts/           e2e.sh 端到端脚本、stress_concurrency.py 并发压测
 Dockerfile / docker-compose.yml / requirements.txt
 ```

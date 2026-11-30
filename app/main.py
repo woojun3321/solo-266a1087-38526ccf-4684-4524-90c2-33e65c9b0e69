@@ -43,6 +43,18 @@ async def domain_error_handler(request: Request, exc: DomainError):
     merged_into = getattr(exc, "merged_into_id", None)
     if merged_into is not None:
         payload["merged_into_id"] = str(merged_into)
+    for field in (
+        "serial",
+        "reserved_batch_no",
+        "batch_no",
+        "reason",
+        "expires_at",
+    ):
+        value = getattr(exc, field, None)
+        if value is not None:
+            payload[field] = (
+                value.isoformat() if hasattr(value, "isoformat") else value
+            )
     return JSONResponse(status_code=exc.http_status, content=payload)
 
 

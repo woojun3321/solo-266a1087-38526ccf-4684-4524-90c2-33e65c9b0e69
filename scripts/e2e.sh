@@ -20,6 +20,26 @@ code=$(post /devices '{"serial":"E2E001"}'); [ "$code" = "201" ] && echo "OK 新
 code=$(post /devices '{"serial":"e2e001"}'); [ "$code" = "409" ] && echo "OK 重号(忽略大小写) -> 409"
 get /devices | jq -e '.[] | select(.serial=="E2E001")' >/dev/null && echo "OK 列表只保留一笔"
 
+echo "== 2b. 批量预留：整批成功返回批号，普通登记不得占用，凭批号逐台登记"
+code=$(post /reservations '{"serials":["BAT001","bat002"],"ttl_seconds":600}')
+[ "$code" = "201" ] && echo "OK 批量预留 -> 201"
+batch_no=$(jq -r '.batch_no' /tmp/resp.json)
+jq -e '.expires_at != null' /tmp/resp.json >/dev/null && echo "OK 返回批号与到期时间"
+code=$(post /devices '{"serial":"BAT001"}')
+[ "$code" = "409" ] && echo "OK 普通登记撞有效预留 -> 409"
+code=$(post /devices "{\"serial\":\"BAT001\",\"batch_no\":\"$batch_no\"}")
+[ "$code" = "201" ] && echo "OK 凭批号登记 -> 201"
+remaining=$(get "/reservations/$batch_no" | jq '.remaining_count')
+[ "$remaining" = "1" ] && echo "OK 批内剩余 1 个号"
+code=$(post /devices "{\"serial\":\"BAT001\",\"batch_no\":\"$batch_no\"}")
+[ "$code" = "409" ] && echo "OK 同一预留不能重复消耗 -> 409"
+
+echo "== 2c. 批内有在役号时整批拒绝，一个号也不留"
+code=$(post /reservations '{"serials":["BATBAD1","e2e001"],"ttl_seconds":600}')
+[ "$code" = "409" ] && echo "OK 批内含在役号 -> 409"
+code=$(post /devices '{"serial":"BATBAD1"}')
+[ "$code" = "201" ] && echo "OK 整批拒绝后该号仍未被预留"
+
 echo "== 3. 并发登记同号：仅一笔成功"
 rm -f /tmp/codes.txt
 for i in $(seq 1 10); do
